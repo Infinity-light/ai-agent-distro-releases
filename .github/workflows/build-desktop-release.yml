@@ -15,6 +15,10 @@ on:
         description: Semantic desktop version (e.g. 1.0.0)
         required: true
         default: 1.0.0
+      macos_runner:
+        description: GitHub-hosted macOS runner label
+        required: false
+        default: macos-15-intel
 
 permissions:
   contents: read
@@ -42,7 +46,7 @@ jobs:
 
   build-macos:
     needs: [validate]
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     timeout-minutes: 35
     steps:
       - name: Checkout private source at bound SHA
