@@ -1,0 +1,294 @@
+name: Build & Publish Zhiduoduo Desktop Releases
+run-name: "desktop-release ${{ inputs.release_tag }} (${{ inputs.source_sha }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Immutable 40-char commit SHA from Infinity-light/ai-agent-distro
+        required: true
+      release_tag:
+        description: GitHub Release tag (e.g. desktop-v1.0.0)
+        required: true
+        default: desktop-v1.0.0
+      version:
+        description: Semantic desktop version (e.g. 1.0.0)
+        required: true
+        default: 1.0.0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zhiduoduo-desktop-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "Validated source_sha=$SOURCE_SHA release_tag=$RELEASE_TAG version=$VERSION"
+
+  build-macos:
+    needs: [validate]
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout private source at bound SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Infinity-light/ai-agent-distro
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.GH_RELEASE_REPO_TOKEN }}
+
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
+        with:
+          version: 10.30.1
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+
+      - name: Install root sharp dependency and desktop dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm --dir apps/desktop install --ignore-workspace --no-frozen-lockfile
+
+      - name: Build macOS DMG and ZIP installers (arm64 + x64)
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          set -Eeuo pipefail
+          pnpm --dir apps/desktop run build:mac
+          ls -lh apps/desktop/release/
+
+      - name: Compute macOS SHA-256 checksums and metadata
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const crypto = require("node:crypto");
+            const dir = path.resolve("apps/desktop/release");
+            const files = fs.readdirSync(dir)
+              .filter((f) => /\.(dmg|zip)$/i.test(f) && !f.endsWith(".blockmap"))
+              .sort();
+            if (files.length < 2) {
+              throw new Error(`Expected macOS .dmg/.zip artifacts, found: ${JSON.stringify(files)}`);
+            }
+            const lines = [];
+            const entries = [];
+            for (const f of files) {
+              const full = path.join(dir, f);
+              const buf = fs.readFileSync(full);
+              const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+              lines.push(`${sha256}  ${f}`);
+              entries.push({ fileName: f, sizeBytes: buf.length, sha256, platform: "macos" });
+            }
+            fs.writeFileSync(path.join(dir, "SHA256SUMS-macos.txt"), lines.join("\n") + "\n", "utf8");
+            fs.writeFileSync(path.join(dir, "metadata-macos.json"), JSON.stringify(entries, null, 2) + "\n", "utf8");
+            console.log(lines.join("\n"));
+          '
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-macos
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+            apps/desktop/release/SHA256SUMS-macos.txt
+            apps/desktop/release/metadata-macos.json
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows:
+    needs: [validate]
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout private source at bound SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Infinity-light/ai-agent-distro
+          ref: ${{ inputs.source_sha }}
+          token: ${{ secrets.GH_RELEASE_REPO_TOKEN }}
+
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
+        with:
+          version: 10.30.1
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+
+      - name: Install root sharp dependency and desktop dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm --dir apps/desktop install --ignore-workspace --no-frozen-lockfile
+
+      - name: Build Windows NSIS installer (x64)
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          set -Eeuo pipefail
+          pnpm --dir apps/desktop run build:win
+          ls -lh apps/desktop/release/
+
+      - name: Compute Windows SHA-256 checksums and metadata
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const crypto = require("node:crypto");
+            const dir = path.resolve("apps/desktop/release");
+            const files = fs.readdirSync(dir)
+              .filter((f) => /\.exe$/i.test(f))
+              .sort();
+            if (files.length < 1) {
+              throw new Error(`Expected Windows .exe artifact, found: ${JSON.stringify(files)}`);
+            }
+            const lines = [];
+            const entries = [];
+            for (const f of files) {
+              const full = path.join(dir, f);
+              const buf = fs.readFileSync(full);
+              const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+              lines.push(`${sha256}  ${f}`);
+              entries.push({ fileName: f, sizeBytes: buf.length, sha256, platform: "windows" });
+            }
+            fs.writeFileSync(path.join(dir, "SHA256SUMS-windows.txt"), lines.join("\n") + "\n", "utf8");
+            fs.writeFileSync(path.join(dir, "metadata-windows.json"), JSON.stringify(entries, null, 2) + "\n", "utf8");
+            console.log(lines.join("\n"));
+          '
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-windows
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/SHA256SUMS-windows.txt
+            apps/desktop/release/metadata-windows.json
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: desktop-windows
+          path: dist-release
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: desktop-macos
+          path: dist-release
+
+      - name: Assemble SHA256SUMS.txt and release-manifest.json
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -Eeuo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const dir = path.resolve("dist-release");
+            const winMeta = JSON.parse(fs.readFileSync(path.join(dir, "metadata-windows.json"), "utf8"));
+            const macMeta = JSON.parse(fs.readFileSync(path.join(dir, "metadata-macos.json"), "utf8"));
+            const all = [...winMeta, ...macMeta];
+            const tag = process.env.RELEASE_TAG;
+            const repo = process.env.REPO;
+            const publishedAt = new Date().toISOString();
+
+            const sums = all.map((item) => `${item.sha256}  ${item.fileName}`).join("\n") + "\n";
+            fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), sums, "utf8");
+
+            const manifest = {
+              version: process.env.VERSION,
+              releaseTag: tag,
+              sourceSha: process.env.SOURCE_SHA,
+              publishedAt,
+              ciRunUrl: `https://github.com/${repo}/actions/runs/${process.env.RUN_ID}`,
+              assets: all.map((item) => {
+                const isArm64 = /arm64/i.test(item.fileName);
+                const ext = path.extname(item.fileName).slice(1).toLowerCase();
+                return {
+                  platform: item.platform,
+                  arch: item.platform === "windows" ? "x64" : (isArm64 ? "arm64" : "x64"),
+                  format: ext,
+                  fileName: item.fileName,
+                  sizeBytes: item.sizeBytes,
+                  sha256: item.sha256,
+                  downloadUrl: `https://github.com/${repo}/releases/download/${tag}/${item.fileName}`,
+                };
+              }),
+            };
+            fs.writeFileSync(path.join(dir, "release-manifest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
+            const notes = [
+              `## 智多多跨境创作台桌面端 v${process.env.VERSION}`,
+              "",
+              `- 源码提交：\`${process.env.SOURCE_SHA}\``,
+              `- CI 构建记录：${manifest.ciRunUrl}`,
+              "- 线上服务地址：https://zhiduoduoai.com/studio",
+              "",
+              "### 安装包与校验指纹（SHA-256）",
+              "```",
+              sums.trim(),
+              "```",
+              "",
+            ].join("\n");
+            fs.writeFileSync(path.join(dir, "release-notes.md"), notes, "utf8");
+            console.log(JSON.stringify(manifest, null, 2));
+          '
+
+      - name: Publish GitHub Release with installers and checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+          FILES=(dist-release/*.exe dist-release/*.dmg dist-release/*.zip dist-release/SHA256SUMS.txt dist-release/release-manifest.json)
+          if gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" -R "$REPO" --title "智多多跨境创作台 v${VERSION}" --notes-file dist-release/release-notes.md
+            gh release upload "$RELEASE_TAG" -R "$REPO" "${FILES[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" -R "$REPO" "${FILES[@]}" \
+              --title "智多多跨境创作台 v${VERSION}" \
+              --notes-file dist-release/release-notes.md
+          fi
